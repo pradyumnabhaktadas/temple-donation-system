@@ -1453,7 +1453,9 @@ def _parse_money_arg(raw):
         value = Decimal(raw)
     except Exception:
         return None
-    return value if value >= 0 else None
+    if not value.is_finite() or value < 0:
+        return None
+    return value
 
 
 def _donor_giving_report():
@@ -1485,6 +1487,8 @@ def _donor_giving_report():
     end_day = datetime.date(year + 1, first_month, 1)
     start_utc, _ = ist_day_bounds_utc(start_day)
     end_utc, _ = ist_day_bounds_utc(end_day)
+    start_naive = datetime.datetime(year, first_month, 1)
+    end_naive = datetime.datetime(year + 1, first_month, 1)
     # (calendar month number, label) in column order.
     month_cols = []
     for i in range(12):
@@ -1501,20 +1505,40 @@ def _donor_giving_report():
     min_total = _parse_money_arg(args.get("min_total"))
     max_total = _parse_money_arg(args.get("max_total"))
 
-    query = (
-        db.session.query(Donor.id, Donor.full_name, Donor.phone, Donation.amount, Donation.donation_date)
-        .join(Donation, Donation.donor_id == Donor.id)
-        .filter(Donation.status == "success", Donation.donation_date >= start_utc,
-                Donation.donation_date < end_utc)
+    # Online donations store UTC-naive timestamps; offline donations store
+    # IST-naive dates/timestamps.  Match each against its own boundaries so
+    # evening IST offline rows aren't double-shifted across month/FY borders.
+    date_window = or_(
+        and_(Donation.payment_mode == "online", Donation.donation_date >= start_utc, Donation.donation_date < end_utc),
+        and_(Donation.payment_mode != "online", Donation.donation_date >= start_naive, Donation.donation_date < end_naive),
     )
+
+    query = (
+        db.session.query(
+            Donor.id, Donor.full_name, Donor.phone,
+            Donation.amount, Donation.donation_date, Donation.payment_mode,
+        )
+        .join(Donation, Donation.donor_id == Donor.id)
+        .filter(Donation.status == "success", date_window)
+    )
+    # BACE Contribution is monthly student rent tracked separately in the
+    # BACE Rent Tracker -- never mix it into Donor Giving (Monthly).
+    bace_campaign = _bace_campaign_or_none()
+    if bace_campaign is not None:
+        query = query.filter(Donation.campaign_id != bace_campaign.id)
     if campaign_id:
         query = query.filter(Donation.campaign_id == campaign_id)
     if q:
         like = f"%{q}%"
-        query = query.filter(Donor.full_name.ilike(like) | Donor.phone.ilike(like) | Donor.email.ilike(like))
+        query = query.filter(
+            Donor.full_name.ilike(like)
+            | Donor.phone.ilike(like)
+            | Donor.whatsapp_number.ilike(like)
+            | Donor.email.ilike(like)
+        )
 
     donors_by_id = {}
-    for donor_id, name, phone, amount, donated_at in query:
+    for donor_id, name, phone, amount, donated_at, payment_mode in query.yield_per(500):
         row = donors_by_id.get(donor_id)
         if row is None:
             row = donors_by_id[donor_id] = {
@@ -1523,7 +1547,8 @@ def _donor_giving_report():
                 "total": Decimal(0), "count": 0, "largest": Decimal(0),
             }
         amount = Decimal(amount)
-        row["months"][to_ist(donated_at).month] += amount
+        local_dt = to_ist(donated_at) if payment_mode == "online" else donated_at
+        row["months"][local_dt.month] += amount
         row["total"] += amount
         row["count"] += 1
         row["largest"] = max(row["largest"], amount)
@@ -1570,11 +1595,19 @@ def donor_giving():
     page = request.args.get("page", 1, type=int) or 1
     pagination = _ListPagination(len(report["rows"]), page, DONOR_GIVING_PER_PAGE)
     start = (pagination.page - 1) * pagination.per_page
-    campaigns = Campaign.query.order_by(Campaign.name).all()
-    first_donation = db.session.query(func.min(Donation.donation_date)).filter(
+    bace_campaign = _bace_campaign_or_none()
+    campaigns = Campaign.query.filter(Campaign.name != "BACE Contribution").order_by(Campaign.name).all()
+    first_query = db.session.query(Donation.donation_date, Donation.payment_mode).filter(
         Donation.status == "success"
-    ).scalar()
-    first_year = to_ist(first_donation).year if first_donation else report["this_year"]
+    )
+    if bace_campaign is not None:
+        first_query = first_query.filter(Donation.campaign_id != bace_campaign.id)
+    first_row = first_query.order_by(Donation.donation_date.asc()).first()
+    if first_row:
+        first_dt = to_ist(first_row[0]) if first_row[1] == "online" else first_row[0]
+        first_year = first_dt.year if report["basis"] == "cy" or first_dt.month >= 4 else first_dt.year - 1
+    else:
+        first_year = report["this_year"]
     years = list(range(report["this_year"], min(first_year, report["this_year"]) - 1, -1))
     if report["year"] not in years:
         years.append(report["year"])

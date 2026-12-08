@@ -407,6 +407,10 @@ def create_app(test_config=None, serving=None):
         with app.app_context():
             db.create_all()
 
+    if serving and not app.config.get("TESTING") and app.config.get("ENABLE_IN_APP_SCHEDULER"):
+        import scheduler
+        scheduler.start_scheduler(app)
+
     return app
 
 

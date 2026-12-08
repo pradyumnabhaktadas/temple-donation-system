@@ -2050,6 +2050,37 @@ def internal_birthday_alert_send():
     return jsonify(response)
 
 
+@bp.route("/internal/weekly-backup/run", methods=["POST"])
+@csrf.exempt
+@_safe_json_route
+def internal_weekly_backup_run():
+    """Authenticated trigger for the weekly full data backup (persistent disk + email)."""
+    expected_token = current_app.config.get("INTERNAL_TASK_TOKEN")
+    if not expected_token:
+        return jsonify({"error": "INTERNAL_TASK_TOKEN not configured"}), 503
+
+    provided_token = request.headers.get("X-Internal-Token", "")
+    if not hmac.compare_digest(provided_token, expected_token):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    payload = request.get_json(silent=True) or {}
+    from scheduler import run_weekly_backup_if_due
+
+    result = run_weekly_backup_if_due(
+        current_app._get_current_object(), force=bool(payload.get("force")),
+    )
+    if result.get("skipped"):
+        return jsonify({"skipped": result["skipped"], "week_key": result["week_key"]})
+    return jsonify({
+        "week_key": result["week_key"],
+        "filename": result["filename"],
+        "size_bytes": result["size_bytes"],
+        "email_sent": result["email_sent"],
+        "emailed_to": result["emailed_to"],
+        "email_skipped_reason": result["email_skipped_reason"],
+    })
+
+
 def _zoho_payment_is_captured(payment_id):
     """Returns (captured: bool, error: str|None). The Zoho webhook's only
     proof a payment is genuine and captured -- unlike _payment_is_captured

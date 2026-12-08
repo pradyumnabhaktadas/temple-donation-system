@@ -83,7 +83,9 @@
       <option value="{{ value }}" {% if report.sort == value %}selected{% endif %}>{{ label }}</option>
       {% endfor %}
       {% if report.sort_key.startswith('m') %}
-      <option value="{{ report.sort }}" selected>Month column ({{ report.sort_order }})</option>
+      {% set sorted_month_num = report.sort_key[1:] | int %}
+      {% set sorted_month_label = (report.month_cols | selectattr('0', 'equalto', sorted_month_num) | map(attribute='1') | first) or report.sort_key %}
+      <option value="{{ report.sort }}" selected>{{ sorted_month_label }} — {{ 'smallest first' if report.sort_order == 'asc' else 'largest first' }}</option>
       {% endif %}
     </select>
   </div>
@@ -96,7 +98,7 @@
 <p class="text-muted small mb-2">
   {{ report.totals.donors }} donor{{ '' if report.totals.donors == 1 else 's' }} &middot;
   {{ report.totals.count }} donation{{ '' if report.totals.count == 1 else 's' }} &middot;
-  Rs. {{ report.totals.total | inr }} received. Only successful donations are counted; months are IST.
+  Rs. {{ report.totals.total | inr }} received. Only successful donations are counted (excluding BACE Contributions); months are IST.
   Click any column heading to sort by it.
 </p>
 

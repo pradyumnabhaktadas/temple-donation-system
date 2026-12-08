@@ -320,6 +320,13 @@ class Config:
     # than Razorpay. Leave blank to refuse all requests to that route
     # (503) rather than run unauthenticated.
     INTERNAL_TASK_TOKEN = os.environ.get("INTERNAL_TASK_TOKEN", "")
+    # Run daily birthday alerts (03:30 IST), daily collection report (04:00 IST),
+    # and weekly full CSV backup (Sun 07:30 IST) inside the always-on web worker
+    # instead of paying for separate Render Cron Job services. Defaults to ON in
+    # production and OFF locally (override with ENABLE_IN_APP_SCHEDULER=true/false).
+    ENABLE_IN_APP_SCHEDULER = os.environ.get(
+        "ENABLE_IN_APP_SCHEDULER", "true" if IS_PRODUCTION else "false"
+    ).strip().lower() not in ("false", "0", "no")
 
     # --- Zoho Forms API (pull, rather than waiting to be pushed to) ---
     #

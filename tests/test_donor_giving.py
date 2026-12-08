@@ -234,3 +234,77 @@ class TestExportAndAccess:
         assert response.status_code == 200
         html = response.get_data(as_text=True)
         assert "/admin/donor-giving" in html
+
+
+@pytest.mark.usefixtures("_logged_in")
+class TestBaceExclusionAndEdgeCases:
+    def test_bace_contributions_are_excluded_from_grid_export_and_dropdown(self, client, app):
+        from models import Campaign
+        bace_camp = Campaign.query.filter_by(name="BACE Contribution").one()
+
+        bace_only = _donor("BACE Only Resident", "9000000011")
+        mixed = _donor("Mixed Donor", "9000000012")
+        _donation(bace_only, "BACE Contribution", 5000, datetime.datetime(2026, 5, 10, 6, 0))
+        _donation(mixed, "BACE Contribution", 4000, datetime.datetime(2026, 5, 10, 6, 0))
+        _donation(mixed, "Annadan", 1500, datetime.datetime(2026, 5, 12, 6, 0))
+
+        html = client.get("/admin/donor-giving?basis=fy&year=2026").get_data(as_text=True)
+        assert "BACE Only Resident" not in html
+        assert "Mixed Donor" in html
+        assert "BACE Contribution</option>" not in html
+        assert "5,000" not in html and "5,500" not in html
+
+        # CSV export also excludes BACE Contribution and only counts Annadan (1500).
+        csv_resp = client.get("/admin/donor-giving/export?basis=fy&year=2026")
+        rows = list(csv.reader(io.StringIO(csv_resp.get_data(as_text=True))))
+        assert len(rows) == 3  # header + Mixed Donor + TOTAL
+        assert rows[1][0] == "Mixed Donor"
+        assert float(rows[1][rows[0].index("Total 2026-27 (Rs)")]) == 1500
+
+        # Direct URL forcing campaign_id=<bace_id> still returns no BACE rows.
+        direct = client.get(f"/admin/donor-giving?basis=fy&year=2026&campaign_id={bace_camp.id}")
+        assert direct.status_code == 200
+        assert "BACE Only Resident" not in direct.get_data(as_text=True)
+        assert "No donations match these filters" in direct.get_data(as_text=True)
+
+    def test_nan_and_infinity_money_filters_do_not_500(self, client, seeded):
+        resp = client.get("/admin/donor-giving?basis=fy&year=2026&min_total=NaN&max_total=Infinity")
+        assert resp.status_code == 200
+        assert len(_names_in_order(resp.get_data(as_text=True))) == 2
+
+    def test_earliest_donation_in_jan_to_mar_includes_prior_fy_in_year_dropdown(self, client, app):
+        early = _donor("Early Feb Donor", "9000000021")
+        _donation(early, "Annadan", 1000, datetime.datetime(2024, 2, 15, 6, 0))
+
+        html = client.get("/admin/donor-giving?basis=fy&year=2026").get_data(as_text=True)
+        # Feb 2024 belongs to FY 2023-24 (year=2023), so 2023-24 must appear in the dropdown.
+        assert 'value="2023"' in html
+        assert "2023-24" in html
+
+    def test_offline_evening_donation_is_not_double_shifted_to_next_month_or_fy(self, client, app):
+        from extensions import db
+        from models import Campaign, Donation
+
+        offline_donor = _donor("Offline Night Donor", "9000000022")
+        camp = Campaign.query.filter_by(name="Annadan").one()
+        # Offline donation recorded on 31 March 2027 22:00 IST (already IST-naive):
+        # must stay in Mar '27 (FY 2026-27), not shift into Apr '27 (FY 2027-28).
+        db.session.add(Donation(
+            donor_id=offline_donor.id, campaign_id=camp.id, amount=2500,
+            payment_mode="cash", status="success",
+            donation_date=datetime.datetime(2027, 3, 31, 22, 0),
+        ))
+        db.session.commit()
+
+        csv_resp = client.get("/admin/donor-giving/export?basis=fy&year=2026&q=Offline+Night")
+        rows = list(csv.reader(io.StringIO(csv_resp.get_data(as_text=True))))
+        assert rows[1][0] == "Offline Night Donor"
+        assert float(rows[1][rows[0].index("Mar '27")]) == 2500
+
+        fy27 = client.get("/admin/donor-giving?basis=fy&year=2027&q=Offline+Night").get_data(as_text=True)
+        assert "Offline Night Donor" not in fy27
+
+    def test_month_sort_dropdown_shows_human_readable_month_label(self, client, seeded):
+        html = client.get("/admin/donor-giving?basis=fy&year=2026&sort=m5_desc").get_data(as_text=True)
+        assert "May &#39;26 — largest first" in html or "May '26 — largest first" in html
+

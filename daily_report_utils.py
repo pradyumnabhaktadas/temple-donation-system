@@ -290,21 +290,23 @@ def send_report(app, report_date=None, force=False):
     because this runs from a CLI script with only an app context, no
     request context -- log_activity() reads Flask-Login's current_user,
     which raises outside a request rather than resolving to "system"."""
-    # Before computing totals, not after: a receipt issued by
-    # reconciliation right now is a real donation that belongs in today's
-    # numbers, so sweeping first means the report and the ledger agree.
-    reconciliation = run_reconciliation_safely(app)
-
-    data = compute_report(report_date)
-    data["reconciliation"] = reconciliation
-    date_key = int(data["report_date"].strftime("%Y%m%d"))
+    target_date = report_date or (now_ist().date() - datetime.timedelta(days=1))
+    date_key = int(target_date.strftime("%Y%m%d"))
 
     if not force:
         already_sent = AdminActivityLog.query.filter_by(
             action="daily_report_sent", target_type="daily_report", target_id=date_key
         ).first()
         if already_sent:
-            return {"skipped": "already_sent", "report_date": data["report_date"]}
+            return {"skipped": "already_sent", "report_date": target_date}
+
+    # Before computing totals, not after: a receipt issued by
+    # reconciliation right now is a real donation that belongs in today's
+    # numbers, so sweeping first means the report and the ledger agree.
+    reconciliation = run_reconciliation_safely(app)
+
+    data = compute_report(target_date)
+    data["reconciliation"] = reconciliation
 
     org_name = app.config.get("ORG_NAME") or "the temple"
     recipients = DailyReportRecipient.query.filter_by(is_active=True).all()

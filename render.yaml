@@ -60,6 +60,11 @@ services:
           property: connectionString
       - key: FLASK_ENV
         value: production
+      # Run daily birthday alerts (03:30 IST), daily collection report (04:00 IST),
+      # and weekly backup (Sun 07:30 IST) inside this always-on Starter web
+      # service so Render Cron Job charges drop to $0/month.
+      - key: ENABLE_IN_APP_SCHEDULER
+        value: "true"
       # Keep the Starter instance within its 512 MB memory budget. Two
       # gthread requests retain responsive admin use without doubling the
       # peak memory used by receipt/report work.
@@ -107,96 +112,20 @@ services:
       - key: BACKUP_EMAIL
         sync: false
 
-  # Runs backup_data.py weekly -- exports donors/donations/lookup lists to
-  # a CSV zip and emails it to BACKUP_EMAIL (or ORG_CONTACT_EMAIL) if SMTP
-  # is set up. This is a separate Render service from the web app with its
-  # own (ephemeral, no `disk:`) filesystem -- a Render persistent disk can
-  # only be attached to one service, so it can't share the web service's
-  # instance/backups/ folder. Email is therefore the durable copy for the
-  # automatic weekly run; use the "Download Backup Now" button in
-  # Admin -> Settings -> Data Backup (or run `python backup_data.py` from
-  # the web service's own Render Shell) if you also want a copy that
-  # persists on the web service's disk.
-  # NOTE: Cron Job services require a Render plan that supports them --
-  # if yours doesn't, delete this block and instead run
-  # `python backup_data.py` weekly from any external scheduler pointed at
-  # this same repo (a free cron-job.org trigger, your own crontab, etc.).
-  - type: cron
-    name: temple-weekly-backup
-    runtime: python
-    schedule: "0 2 * * 0"   # every Sunday, 2 AM UTC
-    buildCommand: pip install -r requirements.txt
-    startCommand: python backup_data.py --dest /tmp/temple-backups
-    envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: temple-donation-db
-          property: connectionString
-      - key: SECRET_KEY
-        sync: false   # same value as the web service's SECRET_KEY
-      - key: ORG_CONTACT_EMAIL
-        sync: false
-      - key: BACKUP_EMAIL
-        sync: false
-      - key: SMTP_HOST
-        sync: false
-      - key: SMTP_USERNAME
-        sync: false
-      - key: SMTP_PASSWORD
-        sync: false
-
-  # Runs daily_report.py at 4:00 AM IST -- a thin HTTP trigger, not the
-  # sender. It POSTs to the web service's own /internal/daily-report/send,
-  # which does the actual emailing (and, once a report template is
-  # approved with Airtel, WhatsApping) of the collection totals for
-  # yesterday/this week/this month to whoever is listed under
-  # Admin -> Settings -> Daily Report Recipients -- see config.py's
-  # INTERNAL_TASK_TOKEN docstring for why the sending itself moved into
-  # the web service instead of running here. This job therefore only
-  # needs enough environment to make that one HTTPS request, not
-  # DATABASE_URL/SECRET_KEY/SMTP_*/WHATSAPP_* -- those live on the web
-  # service now. Render Cron schedules are in UTC: 30 22 * * * is 10:30 PM
-  # UTC, which is 4:00 AM IST the *next* calendar day -- don't "fix" this
-  # to 0 4 * * * expecting 4 AM IST, that would actually run at 4 AM UTC
-  # (9:30 AM IST).
-  # NOTE: Cron Job services require a Render plan that supports them -- see
-  # the same note on temple-weekly-backup above if yours doesn't.
-  - type: cron
-    name: temple-daily-report
-    runtime: python
-    schedule: "30 22 * * *"   # 10:30 PM UTC = 4:00 AM IST (next day)
-    buildCommand: pip install -r requirements.txt
-    startCommand: python daily_report.py
-    envVars:
-      - key: PUBLIC_BASE_URL
-        sync: false   # the web service's own URL, e.g. https://givetokrishna.com
-      - key: INTERNAL_TASK_TOKEN
-        sync: false   # same value as the web service's INTERNAL_TASK_TOKEN (generated there)
-
-  # Daily donor-birthday reminder for contacts configured in Admin ->
-  # Settings -> Birthday Alert Recipients. Runs at 3:30 AM IST (22:00 UTC)
-  # and only triggers the web service; the web service handles SMTP/Airtel.
-  - type: cron
-    name: temple-birthday-alerts
-    runtime: python
-    schedule: "0 22 * * *"
-    buildCommand: pip install -r requirements.txt
-    startCommand: python birthday_alerts.py
-    envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: temple-donation-db
-          property: connectionString
-      - key: PUBLIC_BASE_URL
-        value: https://givetokrishna.com
-      - key: INTERNAL_TASK_TOKEN
-        sync: false
-
-  # Automatic Zoho receipt creation is disabled. The separately managed
-  # temple-zoho-reconcile job is intentionally retained only to identify
-  # Razorpay payment IDs that do not yet have receipts; it never issues
-  # receipts. Staff review and issue any needed receipts manually through
-  # Admin > Zoho Reconcile or Admin > Import Zoho Report.
+  # Scheduled jobs (daily birthday alerts 03:30 IST, daily collection report
+  # + report-only Zoho reconciliation 04:00 IST, weekly full CSV backup Sun
+  # 07:30 IST) now run inside the always-on web service via scheduler.py
+  # (ENABLE_IN_APP_SCHEDULER=true above) at $0/month extra cost -- eliminating
+  # the three separate Render Cron Job services (temple-weekly-backup,
+  # temple-daily-report, temple-birthday-alerts) and also letting weekly
+  # backups save directly onto the web service's persistent instance/backups/
+  # disk in addition to emailing the ZIP.
+  #
+  # Note: if those Cron Job services (or temple-zoho-reconcile) already exist
+  # in the Render Dashboard, delete or suspend them there so Render stops
+  # billing their $1/month minimum per cron service. Manual runs via Render
+  # Shell (`python daily_report.py`, `python birthday_alerts.py`,
+  # `python backup_data.py`) and the /internal/* endpoints still work.
 
 databases:
   - name: temple-donation-db
