@@ -46,6 +46,7 @@ from sqlalchemy import update as sa_update, or_ as sa_or_
 from werkzeug.exceptions import HTTPException
 
 from extensions import db, csrf, limiter
+import public_cache
 from models import (
     Donor, Campaign, Donation, ReceiptCounter, BaceProperty, BaceStudent, Festival, SevaType, LiveToGivePurpose,
     Course, AssociatedWith, PreachingCenter, PreachingCenterPurpose, AdminActivityLog, ZohoForm,
@@ -307,6 +308,23 @@ def find_or_create_donor(data):
     return donor
 
 
+def _load_donate_form_lookups():
+    campaign = Campaign.query.filter_by(name="Live To Give").first()
+    purposes = ()
+    if campaign is not None and campaign.is_active:
+        purposes = tuple(
+            public_cache.PurposeSnap(id=p.id, name=p.name, is_80g=bool(p.is_80g))
+            for p in LiveToGivePurpose.query.filter_by(is_active=True).order_by(LiveToGivePurpose.name).all()
+        )
+    associated_withs = tuple(
+        public_cache.OptionSnap(id=a.id, name=a.name)
+        for a in AssociatedWith.query.filter_by(is_active=True).order_by(
+            AssociatedWith.display_order, AssociatedWith.name
+        ).all()
+    )
+    return public_cache.snapshot_campaign(campaign), purposes, associated_withs
+
+
 @bp.route("/")
 def donate_form():
     """Main public donation page. This *is* the "Live To Give" (Nitya
@@ -321,13 +339,9 @@ def donate_form():
     Purposes) and donor-chosen 80G/Non-80G receipt type per donation are
     unchanged from the old dedicated page -- see Donation.effective_is_80g.
     """
-    campaign = Campaign.query.filter_by(name="Live To Give").first()
-    purposes = []
-    if campaign is not None and campaign.is_active:
-        purposes = LiveToGivePurpose.query.filter_by(is_active=True).order_by(LiveToGivePurpose.name).all()
-    associated_withs = AssociatedWith.query.filter_by(is_active=True).order_by(
-        AssociatedWith.display_order, AssociatedWith.name
-    ).all()
+    campaign, purposes, associated_withs = public_cache.get_or_load(
+        "donate_form_lookups", _load_donate_form_lookups
+    )
     return render_template(
         "donate.html",
         campaign=campaign,
@@ -360,22 +374,38 @@ def _preaching_center_campaign(create=True):
 @bp.route("/pc/<slug>")
 def preaching_center_donate_form(slug):
     """Public, QR-safe collection link for one active preaching center."""
-    center = PreachingCenter.query.filter_by(slug=(slug or "").lower(), is_active=True).first()
-    if center is None:
+    norm_slug = (slug or "").lower()
+
+    def _load_center_page():
+        center = PreachingCenter.query.filter_by(slug=norm_slug, is_active=True).first()
+        if center is None:
+            return None
+        pc_campaign = _preaching_center_campaign(create=True)
+        campaign = pc_campaign if (pc_campaign and pc_campaign.is_active) else None
+        if campaign is None:
+            ltg_campaign = Campaign.query.filter_by(name="Live To Give", is_active=True).first()
+            if ltg_campaign is None:
+                campaign = None
+        purposes = tuple(
+            public_cache.PurposeSnap(id=p.id, name=p.name, is_80g=bool(p.is_80g))
+            for p in (LiveToGivePurpose.query.join(
+                PreachingCenterPurpose,
+                PreachingCenterPurpose.live_to_give_purpose_id == LiveToGivePurpose.id,
+            ).filter(
+                PreachingCenterPurpose.preaching_center_id == center.id,
+                LiveToGivePurpose.is_active.is_(True),
+            ).order_by(LiveToGivePurpose.name).all() if campaign else [])
+        )
+        center_snap = public_cache.PreachingCenterSnap(
+            id=center.id, name=center.name, slug=center.slug, is_active=bool(center.is_active)
+        )
+        return center_snap, public_cache.snapshot_campaign(campaign), purposes
+
+    # Only cache valid active centers so arbitrary 404 slugs cannot pollute memory.
+    cached = public_cache.get_or_load(("pc_form", norm_slug), _load_center_page, cache_none=False)
+    if cached is None:
         return render_template("preaching_center_unavailable.html"), 404
-    pc_campaign = _preaching_center_campaign(create=True)
-    campaign = pc_campaign if (pc_campaign and pc_campaign.is_active) else None
-    if campaign is None:
-        ltg_campaign = Campaign.query.filter_by(name="Live To Give", is_active=True).first()
-        if ltg_campaign is None:
-            campaign = None
-    purposes = (LiveToGivePurpose.query.join(
-        PreachingCenterPurpose,
-        PreachingCenterPurpose.live_to_give_purpose_id == LiveToGivePurpose.id,
-    ).filter(
-        PreachingCenterPurpose.preaching_center_id == center.id,
-        LiveToGivePurpose.is_active.is_(True),
-    ).order_by(LiveToGivePurpose.name).all() if campaign else [])
+    center, campaign, purposes = cached
     response = current_app.make_response(render_template(
         "donate.html", campaign=campaign, purposes=purposes, associated_withs=[],
         razorpay_enabled=current_app.config["RAZORPAY_ENABLED"],
@@ -386,6 +416,17 @@ def preaching_center_donate_form(slug):
     return response
 
 
+def _load_bace_rent_lookups():
+    campaign = Campaign.query.filter_by(name="BACE Contribution").first()
+    if campaign is None or not campaign.is_active:
+        return None, ()
+    properties = tuple(
+        public_cache.OptionSnap(id=p.id, name=p.name)
+        for p in BaceProperty.query.filter_by(is_active=True).order_by(BaceProperty.name).all()
+    )
+    return public_cache.snapshot_campaign(campaign), properties
+
+
 @bp.route("/bace-rent")
 def bace_rent_form():
     """Dedicated collection form for BACE property contributions -- same
@@ -393,12 +434,11 @@ def bace_rent_form():
     polling/receipt), just fixed to the "BACE Contribution" campaign with
     an added "which property" field instead of a general campaign picker.
     The property list is managed at Admin -> BACE."""
-    campaign = Campaign.query.filter_by(name="BACE Contribution").first()
-    if campaign is None or not campaign.is_active:
+    campaign, properties = public_cache.get_or_load("bace_rent_lookups", _load_bace_rent_lookups)
+    if campaign is None:
         flash("The BACE Contribution campaign isn't set up yet -- please contact the office.")
         return redirect(url_for("public.donate_form"))
 
-    properties = BaceProperty.query.filter_by(is_active=True).order_by(BaceProperty.name).all()
     student = None
     token = (request.args.get("rent_for") or "").strip()
     if token:
@@ -422,6 +462,29 @@ def bace_rent_form():
     )
 
 
+def _load_festival_seva_lookups():
+    campaign = Campaign.query.filter_by(name="Festivals").first()
+    if campaign is None or not campaign.is_active:
+        return None, (), (), ()
+    festivals = tuple(
+        public_cache.FestivalSnap(id=f.id, name=f.name, event_date=f.event_date)
+        for f in Festival.query.filter_by(is_active=True).order_by(
+            Festival.event_date.is_(None), Festival.event_date, Festival.name
+        ).all()
+    )
+    seva_types = tuple(
+        public_cache.PricedOptionSnap(id=s.id, name=s.name, suggested_amount=s.suggested_amount)
+        for s in SevaType.query.filter_by(is_active=True).order_by(SevaType.name).all()
+    )
+    associated_withs = tuple(
+        public_cache.OptionSnap(id=a.id, name=a.name)
+        for a in AssociatedWith.query.filter_by(is_active=True).order_by(
+            AssociatedWith.display_order, AssociatedWith.name
+        ).all()
+    )
+    return public_cache.snapshot_campaign(campaign), festivals, seva_types, associated_withs
+
+
 @bp.route("/festival-seva")
 def festival_seva_form():
     """Dedicated collection form for festival donations -- same underlying
@@ -429,18 +492,13 @@ def festival_seva_form():
     with an occasion picker (Festival) and an optional seva/sponsorship
     tier picker (SevaType, which pre-fills a suggested amount). Both lists
     are managed at Admin -> Festivals / Admin -> Seva Types."""
-    campaign = Campaign.query.filter_by(name="Festivals").first()
-    if campaign is None or not campaign.is_active:
+    campaign, festivals, seva_types, associated_withs = public_cache.get_or_load(
+        "festival_seva_lookups", _load_festival_seva_lookups
+    )
+    if campaign is None:
         flash("The Festivals campaign isn't set up yet -- please contact the office.")
         return redirect(url_for("public.donate_form"))
 
-    festivals = Festival.query.filter_by(is_active=True).order_by(
-        Festival.event_date.is_(None), Festival.event_date, Festival.name
-    ).all()
-    seva_types = SevaType.query.filter_by(is_active=True).order_by(SevaType.name).all()
-    associated_withs = AssociatedWith.query.filter_by(is_active=True).order_by(
-        AssociatedWith.display_order, AssociatedWith.name
-    ).all()
     return render_template(
         "festival_seva.html",
         campaign=campaign,
@@ -453,12 +511,7 @@ def festival_seva_form():
     )
 
 
-@bp.route("/courses")
-def courses_form():
-    """Dedicated collection form for Course Fees / Donations -- fixed to the
-    "Course Fees" campaign, with a Course picker (Bhakti Shastri, Bhakti
-    Vaibhav, etc.) managed at Admin -> Courses. Always Non-80G and always
-    sends receipts to the donor."""
+def _load_courses_lookups():
     campaign = Campaign.query.filter_by(name="Course Fees").first()
     if campaign is None:
         campaign = Campaign(name="Course Fees", is_80g=False, suppress_receipt=False, is_active=True)
@@ -470,8 +523,7 @@ def courses_form():
             campaign.suppress_receipt = False
             db.session.commit()
         if not campaign.is_active:
-            flash("The Course Fees campaign isn't active right now -- please contact the office.")
-            return redirect(url_for("public.donate_form"))
+            return None, ()
 
     if Course.query.count() == 0:
         for cname in (
@@ -485,7 +537,24 @@ def courses_form():
             db.session.add(Course(name=cname))
         db.session.commit()
 
-    courses = Course.query.filter_by(is_active=True).order_by(Course.name).all()
+    courses = tuple(
+        public_cache.PricedOptionSnap(id=c.id, name=c.name, suggested_amount=c.suggested_amount)
+        for c in Course.query.filter_by(is_active=True).order_by(Course.name).all()
+    )
+    return public_cache.snapshot_campaign(campaign), courses
+
+
+@bp.route("/courses")
+def courses_form():
+    """Dedicated collection form for Course Fees / Donations -- fixed to the
+    "Course Fees" campaign, with a Course picker (Bhakti Shastri, Bhakti
+    Vaibhav, etc.) managed at Admin -> Courses. Always Non-80G and always
+    sends receipts to the donor."""
+    campaign, courses = public_cache.get_or_load("courses_lookups", _load_courses_lookups)
+    if campaign is None:
+        flash("The Course Fees campaign isn't active right now -- please contact the office.")
+        return redirect(url_for("public.donate_form"))
+
     return render_template(
         "courses.html",
         campaign=campaign,
@@ -494,6 +563,13 @@ def courses_form():
         razorpay_key_id=current_app.config["RAZORPAY_KEY_ID"],
         org_name=current_app.config["ORG_NAME"],
     )
+
+
+def _load_dhoti_kurta_campaign():
+    campaign = Campaign.query.filter_by(name="Dhoti Kurta Contribution").first()
+    if campaign is None or not campaign.is_active:
+        return None
+    return public_cache.snapshot_campaign(campaign)
 
 
 @bp.route("/dhoti-kurta-contribution")
@@ -513,8 +589,8 @@ def dhoti_kurta_form():
     this form has nowhere to collect -- someone wanting to give more than
     that should use the main Give to Krishna form instead.
     """
-    campaign = Campaign.query.filter_by(name="Dhoti Kurta Contribution").first()
-    if campaign is None or not campaign.is_active:
+    campaign = public_cache.get_or_load("dhoti_kurta_campaign", _load_dhoti_kurta_campaign)
+    if campaign is None:
         flash("The Dhoti Kurta Contribution campaign isn't set up yet -- please contact the office.")
         return redirect(url_for("public.donate_form"))
 
@@ -534,7 +610,10 @@ def about_us():
     org_about_text, org_contact_address, org_contact_email are already
     available in every template via the inject_org context processor
     (see app.py), so nothing extra needs to be passed in here."""
-    return render_template("about.html")
+    response = current_app.make_response(render_template("about.html"))
+    if not session:
+        response.headers["Cache-Control"] = "public, max-age=300, s-maxage=600, stale-while-revalidate=3600"
+    return response
 
 
 @bp.route("/live-to-give")

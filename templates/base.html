@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Temple Donations{% endblock %}</title>
-  <meta name="csrf-token" content="{{ csrf_token() }}">
+  {% block csrf_meta %}<meta name="csrf-token" content="{{ csrf_token() }}">{% endblock %}
 
   {% set meta_desc = self.meta_description() | trim if self.meta_description() | trim else (org_about_text or '')[:160] %}
   <meta name="description" content="{{ meta_desc }}">
@@ -32,16 +32,18 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  {% block head_extra %}{% endblock %}
+  <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Inter:wght@400;500;600;700&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"></noscript>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-  <link href="{{ url_for('static', filename='style.css') }}" rel="stylesheet">
+  <link href="{{ static_url('style.css') }}" rel="stylesheet">
 </head>
 <body>
   {% block body %}
   <header class="site-topbar">
     <div class="site-nav container d-flex justify-content-between align-items-center">
       <a href="{{ url_for('public.donate_form') }}" class="site-brand text-decoration-none d-inline-flex flex-column align-items-center text-center">
-        <img src="{{ url_for('static', filename='branding/iskcon_dwarka_logo.png') }}" alt="ISKCON Dwarka Delhi" class="brand-logo-main">
+        <img src="{{ url_for('static', filename='branding/iskcon_dwarka_logo.png') }}" alt="ISKCON Dwarka Delhi" class="brand-logo-main" width="37" height="42" decoding="async">
         <span class="brand-font brand-caption">ISKCON Dwarka Delhi</span>
       </a>
       <div class="site-nav-right d-flex align-items-center gap-2 gap-lg-3">
@@ -73,7 +75,7 @@
           </a> #}
           <a href="{{ url_for('public.donate_form') }}#donation-card" class="nav-give-btn text-decoration-none">🪷 Give Now</a>
         </nav>
-        <img src="{{ url_for('static', filename='branding/iyf_logo.png') }}" alt="ISKCON Youth Forum Dwarka Delhi" class="brand-logo-iyf">
+        <img src="{{ static_url('branding/iyf_logo_web.webp') }}" alt="ISKCON Youth Forum Dwarka Delhi" class="brand-logo-iyf" width="34" height="34" decoding="async">
       </div>
     </div>
   </header>
@@ -91,7 +93,7 @@
     <div class="container footer-grid">
       <div class="footer-col footer-col-brand">
         <div class="footer-brand">
-          <img src="{{ url_for('static', filename='branding/iskcon_dwarka_logo.png') }}" alt="ISKCON Dwarka Delhi" class="footer-brand-logo">
+          <img src="{{ url_for('static', filename='branding/iskcon_dwarka_logo.png') }}" alt="ISKCON Dwarka Delhi" class="footer-brand-logo" width="36" height="40" loading="lazy" decoding="async">
           <div>
             <div class="footer-brand-name">ISKCON Dwarka Delhi Temple</div>
             <div class="footer-brand-sub">ISKCON Youth Forum (IYF), Dwarka Delhi</div>
@@ -165,12 +167,12 @@
   <div class="lightbox-overlay" id="photo-lightbox" role="dialog" aria-modal="true" aria-hidden="true" aria-label="Photo viewer">
     <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close">&times;</button>
     <button type="button" class="lightbox-nav lightbox-prev" id="lightbox-prev" aria-label="Previous photo">&lsaquo;</button>
-    <img class="lightbox-image" id="lightbox-image" src="" alt="">
+    <img class="lightbox-image" id="lightbox-image" alt="">
     <button type="button" class="lightbox-nav lightbox-next" id="lightbox-next" aria-label="Next photo">&rsaquo;</button>
     <div class="lightbox-caption" id="lightbox-caption"></div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" defer></script>
   <script>
   (function () {
     const overlay = document.getElementById('photo-lightbox');
@@ -190,7 +192,7 @@
       if (!group.length) return;
       index = (i + group.length) % group.length;
       const img = group[index];
-      imageEl.src = img.currentSrc || img.src;
+      imageEl.src = img.dataset.fullSrc || img.currentSrc || img.src;
       imageEl.alt = img.alt || '';
       const caption = img.closest('.photo-card')?.querySelector('.photo-card-caption');
       captionEl.textContent = caption ? caption.textContent.trim() : '';

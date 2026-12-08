@@ -1,5 +1,5 @@
 import os
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, url_for
 from dotenv import load_dotenv
 from flask_wtf.csrf import CSRFError
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -8,7 +8,11 @@ load_dotenv()
 
 from config import Config
 from extensions import db, login_manager, csrf, limiter, LIMITER_AVAILABLE
-from models import AdminUser, PreachingCenter
+from models import (
+    AdminUser, AssociatedWith, BaceProperty, Campaign, Course, Festival,
+    LiveToGivePurpose, PreachingCenter, PreachingCenterPurpose, SevaType,
+)
+import public_cache
 from utils import HIGH_VALUE_PAN_THRESHOLD, format_inr, normalize_phone, to_ist, receipt_access_token, mask_pan
 
 
@@ -199,6 +203,11 @@ def create_app(test_config=None, serving=None):
     os.makedirs(os.path.join(app.root_path, "instance"), exist_ok=True)
 
     db.init_app(app)
+    public_cache.invalidate_all()
+    public_cache.register_invalidation_listeners((
+        Campaign, LiveToGivePurpose, AssociatedWith, PreachingCenter,
+        PreachingCenterPurpose, Festival, SevaType, BaceProperty, Course,
+    ))
     login_manager.init_app(app)
     csrf.init_app(app)
     limiter.init_app(app)
@@ -248,6 +257,27 @@ def create_app(test_config=None, serving=None):
     # templates/admin/donations.html's "Full details" modal.
     app.jinja_env.globals["HIGH_VALUE_PAN_THRESHOLD"] = HIGH_VALUE_PAN_THRESHOLD
 
+    # Automatic mtime-based cache-busting for static files (style.css, JS, etc.)
+    # so Cloudflare / browser 7-day caches update immediately after a deploy
+    # without needing manual ?v= bumps. Cached in memory per filename so we
+    # never stat the disk on every request.
+    _static_mtime_cache = {}
+
+    def static_url(filename, **values):
+        mtime = _static_mtime_cache.get(filename)
+        if mtime is None:
+            full_path = os.path.join(app.static_folder, filename)
+            try:
+                mtime = int(os.path.getmtime(full_path))
+            except OSError:
+                mtime = 0
+            _static_mtime_cache[filename] = mtime
+        if mtime:
+            values.setdefault("v", mtime)
+        return url_for("static", filename=filename, **values)
+
+    app.jinja_env.globals["static_url"] = static_url
+
     @login_manager.user_loader
     def load_user(user_id):
         return AdminUser.query.get(int(user_id))
@@ -278,6 +308,15 @@ def create_app(test_config=None, serving=None):
             "public_preaching_centers": _public_preaching_centers(),
         }
 
+    def _load_public_preaching_centers():
+        rows = PreachingCenter.query.filter_by(is_active=True).order_by(PreachingCenter.name).all()
+        return tuple(
+            public_cache.PreachingCenterSnap(
+                id=c.id, name=c.name, slug=c.slug, is_active=bool(c.is_active)
+            )
+            for c in rows
+        )
+
     def _public_preaching_centers():
         """Active centers for the public header dropdown.
 
@@ -288,7 +327,7 @@ def create_app(test_config=None, serving=None):
         if request.blueprint == "admin":
             return []
         try:
-            return PreachingCenter.query.filter_by(is_active=True).order_by(PreachingCenter.name).all()
+            return public_cache.get_or_load("public_preaching_centers", _load_public_preaching_centers)
         except Exception:
             db.session.rollback()
             app.logger.exception("Could not load preaching centers for the site header")

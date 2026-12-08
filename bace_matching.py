@@ -21,50 +21,119 @@ rather than picking one, everywhere this is called from -- a wrong guess
 here would misattribute someone else's rent.
 """
 from collections import defaultdict
+from decimal import Decimal
 
 from flask import current_app
 from flask_login import current_user
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from extensions import db
-from models import BaceStudent, BaceRentPayment, BaceRentMonthClose, AdminActivityLog
+from models import (
+    BaceStudent, BaceRentCharge, BaceRentPayment, BaceRentAdjustment,
+    BaceRentMonthClose, AdminActivityLog,
+)
 from utils import to_ist
 import bace_tracker
 
 
+def reclamp_waiver_for_month(student, for_month):
+    """Trim any existing waiver so paid + waived never exceeds expected rent.
+
+    When a student pays an installment *after* an admin approved a partial
+    waiver, leaving the old waiver amount untouched would let ``paid + waived``
+    exceed the monthly rent and inflate waived totals.  Keep remarks intact if
+    present; delete the adjustment row only if both waiver and remarks become
+    empty.
+    """
+    month = bace_tracker.month_start(for_month)
+    adjustment = BaceRentAdjustment.query.filter_by(
+        student_id=student.id, for_month=month,
+    ).first()
+    if not adjustment or Decimal(adjustment.amount_waived or 0) <= 0:
+        return None
+    charge = BaceRentCharge.query.filter_by(
+        student_id=student.id, for_month=month,
+    ).first()
+    expected = Decimal(charge.amount_due if charge else student.monthly_amount)
+    paid = Decimal(
+        db.session.query(func.coalesce(func.sum(BaceRentPayment.amount_paid), 0))
+        .filter_by(student_id=student.id, for_month=month)
+        .scalar()
+        or 0
+    )
+    max_waivable = max(expected - paid, Decimal("0"))
+    if Decimal(adjustment.amount_waived) > max_waivable:
+        adjustment.amount_waived = max_waivable
+        if max_waivable == 0 and not adjustment.remarks:
+            db.session.delete(adjustment)
+            return Decimal("0")
+        return max_waivable
+    return None
+
+
+def _pick_unique_student(candidates):
+    """Return the single unambiguous student from ``candidates``, or None.
+
+    Prefer Active residents when an older Inactive duplicate shares the same
+    phone or email, so deactivating a former resident does not break matching
+    for a current resident.  Never guess between two Active residents (or two
+    Inactive residents when none are Active).
+    """
+    if not candidates:
+        return None
+    active = [s for s in candidates if s.is_active]
+    if len(active) == 1:
+        return active[0]
+    if len(active) > 1:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 def match_students(donations):
-    """Best-effort match of each donation's donor to a BaceStudent by
-    phone or email. Returns {donation.id: BaceStudent}."""
+    """Best-effort match of each donation to a BaceStudent via explicit
+    personal payment link (``donation.bace_student_id``) first, then by
+    donor phone or case-insensitive email. Returns {donation.id: BaceStudent}."""
+    explicit_ids = {d.bace_student_id for d in donations if getattr(d, "bace_student_id", None)}
     phones = {d.donor.phone for d in donations if d.donor and d.donor.phone}
-    emails = {d.donor.email for d in donations if d.donor and d.donor.email}
-    if not phones and not emails:
+    emails = {d.donor.email.strip().lower() for d in donations if d.donor and d.donor.email}
+    if not explicit_ids and not phones and not emails:
         return {}
 
     conditions = []
+    if explicit_ids:
+        conditions.append(BaceStudent.id.in_(explicit_ids))
     if phones:
         conditions.append(BaceStudent.phone.in_(phones))
     if emails:
-        conditions.append(BaceStudent.email.in_(emails))
+        conditions.append(func.lower(BaceStudent.email).in_(emails))
     candidates = BaceStudent.query.filter(or_(*conditions)).all()
 
+    by_id = {}
     by_phone = defaultdict(list)
     by_email = defaultdict(list)
     for s in candidates:
+        by_id[s.id] = s
         if s.phone:
             by_phone[s.phone].append(s)
         if s.email:
-            by_email[s.email].append(s)
+            by_email[s.email.strip().lower()].append(s)
 
     matched = {}
     for d in donations:
+        explicit_id = getattr(d, "bace_student_id", None)
+        if explicit_id and explicit_id in by_id:
+            matched[d.id] = by_id[explicit_id]
+            continue
         if not d.donor:
             continue
         found = None
-        if d.donor.phone and len(by_phone.get(d.donor.phone, [])) == 1:
-            found = by_phone[d.donor.phone][0]
-        elif d.donor.email and len(by_email.get(d.donor.email, [])) == 1:
-            found = by_email[d.donor.email][0]
+        if d.donor.phone:
+            found = _pick_unique_student(by_phone.get(d.donor.phone, []))
+        if found is None and d.donor.email:
+            found = _pick_unique_student(by_email.get(d.donor.email.strip().lower(), []))
         if found:
             matched[d.id] = found
     return matched
@@ -143,6 +212,8 @@ def record_matched_donation(donation, student=None):
             donation.id,
         )
         return None
+
+    reclamp_waiver_for_month(student, for_month)
 
     # Same activity-log convention as admin.py's log_activity() (falls
     # back to "system" when there's no logged-in admin -- true for the

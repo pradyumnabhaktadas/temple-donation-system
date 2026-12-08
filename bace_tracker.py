@@ -115,13 +115,15 @@ def adjustments_by_student_month(adjustments):
     return rows
 
 
-def status_for(monthly_amount, joined_month, month, paid, waived=0, today=None):
+def status_for(monthly_amount, joined_month, month, paid, waived=0, today=None, last_active_month=None):
     """Paid/Partial/Pending/Upcoming/N/A for one student-month. `paid` is
     the Decimal total already paid for that exact month (from
     payments_by_student_month) -- 0 if nothing was found."""
     today = today or datetime.date.today()
     month = month_start(month)
     if month < month_start(joined_month):
+        return STATUS_NA
+    if last_active_month is not None and month > month_start(last_active_month):
         return STATUS_NA
     if month > month_start(today):
         return STATUS_UPCOMING
@@ -173,24 +175,55 @@ def build_rent_summary(students, payments, months, today=None, charges=None, adj
         joined = month_start(student.joined_month)
         monthly_amount = Decimal(student.monthly_amount)
 
+        # Inactive students should not keep accruing phantom arrears in
+        # months after they left.  Without a separate left_month column, the
+        # latest month with any recorded charge, payment, or adjustment
+        # bounds their active stay; an inactive student with zero ledger
+        # activity at all owes nothing.
+        is_active = getattr(student, "status", "Active") == "Active"
+        if is_active:
+            end_month = this_month
+            has_active_window = joined <= this_month
+        else:
+            activity_months = (
+                set(charge_by_month.keys())
+                | set(paid_by_month.keys())
+                | set(adjustment_by_month.keys())
+            )
+            eligible_activity = [m for m in activity_months if joined <= m <= this_month]
+            if eligible_activity:
+                end_month = max(eligible_activity)
+                has_active_window = True
+            else:
+                end_month = None
+                has_active_window = False
+
         statuses = {}
         paid_amounts = {}
         waived_amounts = {}
         expected_amounts = {}
         for month in months:
-            month_paid = paid_by_month.get(month_start(month), Decimal("0"))
-            adjustment = adjustment_by_month.get(month_start(month))
+            m_start = month_start(month)
+            month_paid = paid_by_month.get(m_start, Decimal("0"))
+            adjustment = adjustment_by_month.get(m_start)
             waived_amount = Decimal(adjustment.amount_waived or 0) if adjustment else Decimal("0")
-            expected_amount = charge_by_month.get(month_start(month), monthly_amount)
-            statuses[month] = status_for(expected_amount, joined, month, month_paid, waived_amount, today)
+            expected_amount = charge_by_month.get(m_start, monthly_amount)
+            if not has_active_window:
+                statuses[month] = STATUS_NA
+            else:
+                statuses[month] = status_for(
+                    expected_amount, joined, month, month_paid, waived_amount, today,
+                    last_active_month=None if is_active else end_month,
+                )
             paid_amounts[month] = month_paid
             waived_amounts[month] = waived_amount
             expected_amounts[month] = expected_amount
 
-        # Balance due / months behind: every month from joined through
-        # this month, regardless of whether it's in the visible `months`
-        # window -- a Tracker filtered to "just this quarter" must not
-        # under-report what a student actually owes.
+        # Balance due / months behind: every due month from joined through
+        # end_month (this_month for active students, last recorded activity
+        # month for inactive students), regardless of whether it's in the
+        # visible `months` window -- a Tracker filtered to "just this
+        # quarter" must not under-report what a student actually owes.
         total_paid = sum(paid_by_month.values(), Decimal("0"))
         total_waived = sum(
             (Decimal(adjustment.amount_waived or 0) for adjustment in adjustment_by_month.values()),
@@ -200,8 +233,8 @@ def build_rent_summary(students, payments, months, today=None, charges=None, adj
         months_behind = 0
         this_month_status = STATUS_NA
         this_month_due = Decimal("0")
-        if joined <= this_month:
-            for month in months_between(joined, this_month):
+        if has_active_window and joined <= end_month:
+            for month in months_between(joined, end_month):
                 paid = paid_by_month.get(month, Decimal("0"))
                 adjustment = adjustment_by_month.get(month)
                 waived = Decimal(adjustment.amount_waived or 0) if adjustment else Decimal("0")
@@ -211,7 +244,10 @@ def build_rent_summary(students, payments, months, today=None, charges=None, adj
                     balance_due += short
                     months_behind += 1
                 if month == this_month:
-                    this_month_status = status_for(expected_amount, joined, month, paid, waived, today)
+                    this_month_status = status_for(
+                        expected_amount, joined, month, paid, waived, today,
+                        last_active_month=None if is_active else end_month,
+                    )
                     this_month_due = short if short > 0 else Decimal("0")
 
         summary.append({

@@ -15,7 +15,7 @@ from flask import (
     current_app, Response, abort, jsonify,
 )
 from flask_login import login_user, logout_user, login_required, current_user
-from sqlalchemy import func, extract, or_
+from sqlalchemy import and_, func, extract, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, joinedload, load_only
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -136,6 +136,36 @@ def _reject_closed_bace_month(for_month, return_endpoint="admin.bace_payments"):
         )
         return redirect(url_for(return_endpoint))
     return None
+
+
+def _unlink_bace_rent_payments_for_donation(donation, action_phrase):
+    """Remove BaceRentPayment rows linked to ``donation`` unless locked.
+
+    Cancelling a BACE Contribution donation or reassigning it to a different
+    campaign must not leave ghost rent payments marking a student Paid in
+    the tracker.  If any linked rent row sits in a closed accounting month,
+    refuse the action so closed statements cannot be silently altered.
+    """
+    linked = BaceRentPayment.query.filter_by(source_donation_id=donation.id).all()
+    if not linked:
+        return 0, None
+    for payment in linked:
+        if _bace_month_is_closed(payment.for_month):
+            return 0, (
+                f"Cannot {action_phrase} because its linked BACE rent payment in "
+                f"{payment.for_month:%B %Y} is in a closed month. "
+                "Reopen that month on the BACE Dashboard first."
+            )
+    for payment in linked:
+        student_name = payment.student.full_name if payment.student else "(unknown)"
+        log_activity(
+            "bace_payment_delete", "bace_rent_payment", payment.id,
+            f"Auto-removed Rs. {payment.amount_paid:,.2f} from '{student_name}' for "
+            f"{payment.for_month:%b %Y} after donation {donation.receipt_number or ('#' + str(donation.id))} "
+            f"was changed ({action_phrase})",
+        )
+        db.session.delete(payment)
+    return len(linked), None
 
 
 def log_activity(action, target_type=None, target_id=None, details=None):
@@ -2177,6 +2207,13 @@ def cancel_donation(donation_id):
         flash("Please give a reason for cancelling this donation.")
         return redirect(url_for("admin.donor_detail", donor_id=donation.donor_id))
 
+    removed_rent_count, unlink_error = _unlink_bace_rent_payments_for_donation(
+        donation, "cancel this donation",
+    )
+    if unlink_error:
+        flash(unlink_error)
+        return redirect(url_for("admin.donor_detail", donor_id=donation.donor_id))
+
     donation.status = "cancelled"
     donation.cancelled_at = datetime.datetime.utcnow()
     donation.cancelled_by = current_user.username
@@ -2200,8 +2237,12 @@ def cancel_donation(donation_id):
             args=(app, donation.id), daemon=True,
         ).start()
 
+    rent_note = (
+        f" Removed {removed_rent_count} linked BACE rent payment(s)."
+        if removed_rent_count else ""
+    )
     flash(
-        f"Donation {donation.receipt_number or ('#' + str(donation.id))} has been cancelled. "
+        f"Donation {donation.receipt_number or ('#' + str(donation.id))} has been cancelled.{rent_note} "
         "Sending email and WhatsApp notices now when the donor has those contacts configured."
     )
     return redirect(url_for("admin.donor_detail", donor_id=donation.donor_id))
@@ -2229,6 +2270,16 @@ def restore_donation(donation_id):
         details=f"Restored donation {donation.receipt_number or ('#' + str(donation.id))} (Rs. {donation.amount})",
     )
     db.session.commit()
+
+    if donation.campaign and donation.campaign.name == "BACE Contribution" and donation.bace_property_id:
+        try:
+            bace_matching.record_matched_donation(donation)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception(
+                "Auto-recording BACE rent payment failed on restore for donation id=%s", donation.id,
+            )
 
     flash(f"Donation {donation.receipt_number or ('#' + str(donation.id))} has been restored.")
     return redirect(url_for("admin.donor_detail", donor_id=donation.donor_id))
@@ -2535,6 +2586,15 @@ def reassign_donation_campaign(donation_id):
         old_receipt_number = donation.receipt_number
         old_is_80g = donation.effective_is_80g
 
+        removed_rent_count = 0
+        if old_campaign_name == "BACE Contribution" and new_campaign.name != "BACE Contribution":
+            removed_rent_count, unlink_error = _unlink_bace_rent_payments_for_donation(
+                donation, "reassign this donation out of BACE Contribution",
+            )
+            if unlink_error:
+                flash(unlink_error, "danger")
+                return redirect(url_for("admin.reassign_donation_campaign", donation_id=donation_id))
+
         # The *_id columns, not the relationship objects. donation was
         # already read for old_is_80g above -- effective_is_80g touches
         # donation.live_to_give_purpose, which SQLAlchemy caches on the
@@ -2549,6 +2609,8 @@ def reassign_donation_campaign(donation_id):
         donation.bace_property_id = (
             bace_property_id if new_campaign.name == "BACE Contribution" else None
         )
+        if new_campaign.name != "BACE Contribution":
+            donation.bace_student_id = None
         donation.festival_id = festival_id if new_campaign.name == "Festivals" else None
         donation.seva_type_id = seva_type_id if new_campaign.name == "Festivals" else None
         donation.live_to_give_purpose_id = (
@@ -2583,6 +2645,16 @@ def reassign_donation_campaign(donation_id):
         log_activity("donation_reassign_campaign", "donation", donation.id, detail)
         db.session.commit()
 
+        if new_campaign.name == "BACE Contribution" and donation.bace_property_id:
+            try:
+                bace_matching.record_matched_donation(donation)
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                current_app.logger.exception(
+                    "Auto-recording BACE rent payment failed on reassign for donation id=%s", donation.id,
+                )
+
         if request.form.get("resend_receipt") == "yes":
             app = current_app._get_current_object()
             if app.config.get("TESTING"):
@@ -2593,7 +2665,11 @@ def reassign_donation_campaign(donation_id):
                     args=(app, donation.id, pdf_bytes), daemon=True,
                 ).start()
 
-        flash(f"Donation reassigned to '{new_campaign.name}'. Receipt {old_receipt_number} regenerated to match.")
+        rent_note = (
+            f" Removed {removed_rent_count} linked BACE rent payment(s)."
+            if removed_rent_count else ""
+        )
+        flash(f"Donation reassigned to '{new_campaign.name}'. Receipt {old_receipt_number} regenerated to match.{rent_note}")
         return redirect(url_for("admin.donor_detail", donor_id=donation.donor_id))
 
     return render_template(
@@ -5367,7 +5443,7 @@ def _validated_optional_email(raw):
     daily_report_recipients() already uses. Returns (value, None) or
     (None, error). Blank input is valid (the field is optional) and
     returns (None, None)."""
-    value = (raw or "").strip()
+    value = (raw or "").strip().lower()
     if not value:
         return None, None
     if "@" not in value or "." not in value.split("@")[-1]:
@@ -5456,7 +5532,7 @@ def bace_students():
             if student.phone:
                 contact_filters.append(Donor.phone == student.phone)
             if student.email:
-                contact_filters.append(Donor.email == student.email)
+                contact_filters.append(func.lower(Donor.email) == student.email.lower())
             past_donations = (
                 Donation.query.join(Donor, Donation.donor_id == Donor.id)
                 .filter(
@@ -5488,7 +5564,7 @@ def bace_students():
         )
     if bace_property_id:
         query = query.filter_by(bace_property_id=bace_property_id)
-    students = query.order_by(BaceStudent.status, BaceStudent.full_name).all()
+    students = query.options(joinedload(BaceStudent.bace_property)).order_by(BaceStudent.status, BaceStudent.full_name).all()
     properties = BaceProperty.query.filter_by(is_active=True).order_by(BaceProperty.name).all()
 
     # "Add to roster" quick-link from Admin -> BACE Contribution Logs (see
@@ -5581,22 +5657,29 @@ def bace_student_edit(student_id):
         # balance.  A current charge may already exist because the dashboard
         # or tracker was opened before this edit.
         current_month = bace_tracker.month_start(now_ist().date())
-        if student.is_active and joined_month <= current_month and monthly_amount != previous_monthly_amount:
-            current_charge = BaceRentCharge.query.filter_by(
-                student_id=student.id, for_month=current_month,
-            ).first()
-            if current_charge:
-                current_charge.amount_due = monthly_amount
-            else:
-                db.session.add(BaceRentCharge(
-                    student_id=student.id, bace_property_id=bace_property_id,
-                    for_month=current_month, amount_due=monthly_amount,
-                ))
-        # A property move takes effect in the open collection month.  Older
-        # charge/payment snapshots remain where they were earned.
         current_charge = BaceRentCharge.query.filter_by(
             student_id=student.id, for_month=current_month,
         ).first()
+        if joined_month > current_month:
+            # If joined_month was pushed into the future, drop any premature
+            # current-month charge so statements don't bill before the stay
+            # begins (only if no payment was already logged for that month).
+            if current_charge and not BaceRentPayment.query.filter_by(
+                student_id=student.id, for_month=current_month,
+            ).first():
+                db.session.delete(current_charge)
+                current_charge = None
+        elif student.is_active and monthly_amount != previous_monthly_amount:
+            if current_charge:
+                current_charge.amount_due = monthly_amount
+            else:
+                current_charge = BaceRentCharge(
+                    student_id=student.id, bace_property_id=bace_property_id,
+                    for_month=current_month, amount_due=monthly_amount,
+                )
+                db.session.add(current_charge)
+        # A property move takes effect in the open collection month.  Older
+        # charge/payment snapshots remain where they were earned.
         if current_charge:
             current_charge.bace_property_id = bace_property_id
         db.session.commit()
@@ -5615,9 +5698,11 @@ def bace_student_delete(student_id):
     student = BaceStudent.query.get_or_404(student_id)
     has_payments = BaceRentPayment.query.filter_by(student_id=student.id).first() is not None
     has_ledger_entries = BaceRentCharge.query.filter_by(student_id=student.id).first() is not None
-    if has_payments or has_ledger_entries:
+    has_adjustments = BaceRentAdjustment.query.filter_by(student_id=student.id).first() is not None
+    has_linked_donations = Donation.query.filter_by(bace_student_id=student.id).first() is not None
+    if has_payments or has_ledger_entries or has_adjustments or has_linked_donations:
         flash(
-            f"Can't delete '{student.full_name}' -- they have payment or monthly-ledger history. "
+            f"Can't delete '{student.full_name}' -- they have payment, waiver, donation, or monthly-ledger history. "
             "Set their status to Inactive instead so their history stays intact."
         )
         return redirect(url_for("admin.bace_students"))
@@ -5734,6 +5819,8 @@ def bace_payments():
             source_donation_id=source_donation_id or None,
         )
         db.session.add(payment)
+        db.session.flush()
+        bace_matching.reclamp_waiver_for_month(student, for_month)
         db.session.commit()
         log_activity(
             "bace_payment_add", "bace_rent_payment", payment.id,
@@ -5744,14 +5831,14 @@ def bace_payments():
         return redirect(return_to or url_for("admin.bace_payments"))
 
     student_id = request.args.get("student_id", type=int)
-    query = BaceRentPayment.query
+    query = BaceRentPayment.query.options(joinedload(BaceRentPayment.student))
     if student_id:
         query = query.filter_by(student_id=student_id)
     page = request.args.get("page", 1, type=int)
     pagination = query.order_by(BaceRentPayment.date_paid.desc(), BaceRentPayment.id.desc()).paginate(
         page=page, per_page=50, error_out=False,
     )
-    students = BaceStudent.query.order_by(BaceStudent.full_name).all()
+    students = BaceStudent.query.options(joinedload(BaceStudent.bace_property)).order_by(BaceStudent.full_name).all()
     active_students = [s for s in students if s.is_active]
 
     # "Record as rent payment" quick-link from Admin -> BACE Contribution
@@ -5788,7 +5875,10 @@ def export_bace_payments():
     currently applied -- every column shown on screen, unpaginated --
     same convention as export_donations()/export_bace_contributions()."""
     student_id = request.args.get("student_id", type=int)
-    query = BaceRentPayment.query
+    query = BaceRentPayment.query.options(
+        joinedload(BaceRentPayment.bace_property),
+        joinedload(BaceRentPayment.student).joinedload(BaceStudent.bace_property),
+    )
     if student_id:
         query = query.filter_by(student_id=student_id)
     rows = query.order_by(BaceRentPayment.date_paid.desc(), BaceRentPayment.id.desc()).all()
@@ -5812,12 +5902,13 @@ def export_bace_payments():
     ])
     for p in rows:
         student = p.student
+        prop = p.bace_property or (student.bace_property if student else None)
         writer.writerow(csv_safe_row([
             p.date_paid.strftime("%d-%m-%Y"),
             student.full_name if student else "(deleted)",
             student.phone if student else "",
             student.email if student else "",
-            student.bace_property.name if student and student.bace_property else "",
+            prop.name if prop else "",
             p.for_month.strftime("%b %Y"),
             float(p.amount_paid),
             p.mode or "",
@@ -5864,39 +5955,52 @@ def export_bace_monthly_statement():
         BaceRentAdjustment.for_month == month,
         BaceRentAdjustment.student_id.in_(student_ids),
     ).all() if student_ids else []
-    expected_by_student = {charge.student_id: float(charge.amount_due) for charge in charges}
+    charge_by_student = {charge.student_id: charge for charge in charges}
     paid_by_student = bace_tracker.payments_by_student_month(payments)
     adjustment_by_student = bace_tracker.adjustments_by_student_month(adjustments)
+    has_ledger_for_month = bool(charge_by_student)
 
-    totals = {prop.id: {"expected": 0.0, "paid": 0.0, "waived": 0.0, "students": 0} for prop in properties}
+    totals = {prop.id: {"expected": 0.0, "paid": 0.0, "waived": 0.0, "pending": 0.0, "students": 0} for prop in properties}
     for student in students:
-        expected = expected_by_student.get(student.id, 0.0)
-        if not expected:
+        charge = charge_by_student.get(student.id)
+        paid = float(paid_by_student.get(student.id, {}).get(month, 0))
+        adjustment = adjustment_by_student.get(student.id, {}).get(month)
+        waived = float(adjustment.amount_waived if adjustment else 0)
+        if charge is not None:
+            expected = float(charge.amount_due)
+        elif not has_ledger_for_month and (student.is_active or paid > 0 or waived > 0):
+            # Historical month prior to BaceRentCharge rollout: fall back to
+            # monthly_amount for active students (or inactive ones who paid/waived).
+            expected = float(student.monthly_amount)
+        elif paid > 0 or waived > 0:
+            expected = 0.0
+        else:
             continue
-        charge = next((c for c in charges if c.student_id == student.id), None)
         property_id = (charge.bace_property_id if charge and charge.bace_property_id else student.bace_property_id)
-        bucket = totals.setdefault(property_id, {"expected": 0.0, "paid": 0.0, "waived": 0.0, "students": 0})
+        bucket = totals.setdefault(property_id, {"expected": 0.0, "paid": 0.0, "waived": 0.0, "pending": 0.0, "students": 0})
         bucket["students"] += 1
         bucket["expected"] += expected
-        bucket["paid"] += float(paid_by_student.get(student.id, {}).get(month, 0))
-        adjustment = adjustment_by_student.get(student.id, {}).get(month)
-        bucket["waived"] += float(adjustment.amount_waived if adjustment else 0)
+        bucket["paid"] += paid
+        bucket["waived"] += waived
+        bucket["pending"] += max(expected - paid - waived, 0.0)
 
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["BACE monthly accounting statement", month.strftime("%B %Y")])
     writer.writerow(["Property", "Students due", "Expected rent (Rs)", "Received (Rs)", "Waived (Rs)", "Balance due (Rs)"])
-    grand_expected = grand_paid = grand_waived = 0.0
+    grand_expected = grand_paid = grand_waived = grand_pending = 0.0
     for prop in properties:
         bucket = totals.get(prop.id, {})
         expected = bucket.get("expected", 0.0)
         paid = bucket.get("paid", 0.0)
         waived = bucket.get("waived", 0.0)
+        pending = bucket.get("pending", 0.0)
         grand_expected += expected
         grand_paid += paid
         grand_waived += waived
-        writer.writerow(csv_safe_row([prop.name, bucket.get("students", 0), expected, paid, waived, expected - paid - waived]))
-    writer.writerow(["Total", "", grand_expected, grand_paid, grand_waived, grand_expected - grand_paid - grand_waived])
+        grand_pending += pending
+        writer.writerow(csv_safe_row([prop.name, bucket.get("students", 0), expected, paid, waived, pending]))
+    writer.writerow(["Total", "", grand_expected, grand_paid, grand_waived, grand_pending])
     return Response(
         output.getvalue(), mimetype="text/csv",
         headers={"Content-Disposition": f"attachment;filename=BACE_Monthly_Statement_{month:%Y-%m}.csv"},
@@ -5973,6 +6077,28 @@ def bace_payment_edit(payment_id):
             if duplicate:
                 flash("That reference is already recorded for this student and month.")
                 return redirect(url_for("admin.bace_payment_edit", payment_id=payment.id))
+        # Preserve the source-donation ceiling when editing an allocation
+        # linked to a BACE Contribution so a correction cannot exceed the
+        # original contribution amount.
+        if payment.source_donation_id:
+            source_donation = Donation.query.get(payment.source_donation_id)
+            if source_donation is not None:
+                other_allocated = Decimal(
+                    db.session.query(func.coalesce(func.sum(BaceRentPayment.amount_paid), 0))
+                    .filter(
+                        BaceRentPayment.source_donation_id == payment.source_donation_id,
+                        BaceRentPayment.id != payment.id,
+                    )
+                    .scalar()
+                    or 0
+                )
+                if other_allocated + Decimal(str(amount_paid)) > Decimal(source_donation.amount) + Decimal("0.005"):
+                    max_allowed = max(Decimal(source_donation.amount) - other_allocated, Decimal("0"))
+                    flash(
+                        f"Cannot exceed the linked contribution amount of Rs. {source_donation.amount:,.2f} "
+                        f"(at most Rs. {max_allowed:,.2f} available for this row)."
+                    )
+                    return redirect(url_for("admin.bace_payment_edit", payment_id=payment.id))
         before = (
             f"{payment.student.full_name if payment.student else '(deleted student)'}, "
             f"{payment.bace_property.name if payment.bace_property else '(no property)'}, "
@@ -5986,6 +6112,8 @@ def bace_payment_edit(payment_id):
         payment.date_paid = date_paid
         payment.mode = mode
         payment.reference = reference
+        db.session.flush()
+        bace_matching.reclamp_waiver_for_month(student, for_month)
         log_activity(
             "bace_payment_edit", "bace_rent_payment", payment.id,
             f"Corrected payment: {before} -> {student.full_name}, "
@@ -6207,6 +6335,7 @@ def bace_rent_adjustment(student_id, month):
             adjustment.amount_waived = waived_amount
             adjustment.remarks = remarks
             adjustment.recorded_by = current_user.username
+            db.session.flush()
             log_activity(
                 "bace_rent_adjustment_save", "bace_rent_adjustment", adjustment.id,
                 f"Set Rs. {waived_amount:,.2f} waiver for '{student.full_name}' in {for_month:%b %Y}"
@@ -6306,17 +6435,22 @@ def bace_dashboard():
     this_month = bace_tracker.month_start(today)
     _month, ledger_count, ledger_created = _ensure_current_bace_rent_charges(today)
 
-    students = BaceStudent.query.filter_by(status="Active").all()
+    students = BaceStudent.query.options(joinedload(BaceStudent.bace_property)).filter_by(status="Active").all()
+    student_ids = [s.id for s in students]
+    # Load all historical payments, charges, and adjustments for active
+    # students (not just this_month) so build_rent_summary() computes the
+    # true cumulative `balance_due` for the Student Lookup table, matching
+    # the Tracker and Student Ledger.  This-month KPIs below still scope
+    # strictly to `this_month`.
     payments = BaceRentPayment.query.filter(
-        BaceRentPayment.student_id.in_([s.id for s in students]),
-        BaceRentPayment.for_month == this_month,
-    ).all() if students else []
+        BaceRentPayment.student_id.in_(student_ids),
+    ).all() if student_ids else []
     charges = BaceRentCharge.query.filter(
-        BaceRentCharge.student_id.in_([s.id for s in students]), BaceRentCharge.for_month == this_month,
-    ).all() if students else []
+        BaceRentCharge.student_id.in_(student_ids),
+    ).all() if student_ids else []
     adjustments = BaceRentAdjustment.query.filter(
-        BaceRentAdjustment.student_id.in_([s.id for s in students]), BaceRentAdjustment.for_month == this_month,
-    ).all() if students else []
+        BaceRentAdjustment.student_id.in_(student_ids),
+    ).all() if student_ids else []
     summary = bace_tracker.build_rent_summary(
         students, payments, [this_month], today=today, charges=charges, adjustments=adjustments,
     )
@@ -6338,42 +6472,70 @@ def bace_dashboard():
     for row in summary:
         prop_name = row["student"].bace_property.name if row["student"].bace_property else "(no property)"
         bucket = by_property.setdefault(
-            prop_name, {"students": 0, "expected": 0.0, "collected": 0.0, "waived": 0.0},
+            prop_name,
+            {"students": 0, "expected": 0.0, "collected": 0.0, "waived": 0.0, "pending": 0.0, "settled_capped": 0.0},
         )
         if row["this_month_status"] == bace_tracker.STATUS_NA:
             continue
+        row_expected = float(row["this_month_expected"])
+        row_due = float(row["this_month_due"])
         bucket["students"] += 1
-        bucket["expected"] += float(row["this_month_expected"])
+        bucket["expected"] += row_expected
         bucket["collected"] += float(row["paid_amounts"].get(this_month, 0))
         bucket["waived"] += float(row["waived_amounts"].get(this_month, 0))
+        bucket["pending"] += row_due
+        bucket["settled_capped"] += max(row_expected - row_due, 0.0)
     base_rows = []
     for name, b in sorted(by_property.items()):
-        settled = b["collected"] + b["waived"]
-        pct = (settled / b["expected"] * 100) if b["expected"] else 0
+        pct = (b["settled_capped"] / b["expected"] * 100) if b["expected"] else 0
         base_rows.append({
             "name": name, "students": b["students"], "expected": b["expected"],
             "collected": b["collected"], "waived": b["waived"],
-            "pending": b["expected"] - settled, "pct": pct,
+            "pending": b["pending"], "pct": pct,
         })
 
-    # Reconciliation alerts: only successful BACE contributions that have
-    # not yet become a rent-payment row need staff attention.  Match them
-    # once as a batch so the dashboard distinguishes a one-click-ready
-    # match from a donation that needs a manual student choice.
+    # Reconciliation alerts: successful BACE contributions that have not yet
+    # been fully allocated to rent payments need staff attention -- including
+    # partially allocated contributions where part of the amount is still
+    # unassigned.
     campaign = _bace_campaign_or_none()
-    reconciliation = {"matched": 0, "unmatched": 0}
+    reconciliation = {"matched": 0, "unmatched": 0, "partial": 0}
     if campaign:
-        recorded_sources = db.session.query(BaceRentPayment.source_donation_id).filter(
-            BaceRentPayment.source_donation_id.isnot(None)
+        allocated_by_donation = dict(
+            db.session.query(
+                BaceRentPayment.source_donation_id,
+                func.coalesce(func.sum(BaceRentPayment.amount_paid), 0),
+            )
+            .filter(BaceRentPayment.source_donation_id.isnot(None))
+            .group_by(BaceRentPayment.source_donation_id)
+            .all()
         )
-        outstanding_contributions = Donation.query.filter(
+        all_success = Donation.query.options(joinedload(Donation.donor)).filter(
             Donation.campaign_id == campaign.id,
             Donation.status == "success",
-            ~Donation.id.in_(recorded_sources),
         ).all()
-        matched = bace_matching.match_students(outstanding_contributions)
+        unrecorded_contributions = []
+        for d in all_success:
+            allocated = Decimal(allocated_by_donation.get(d.id) or 0)
+            if allocated <= 0:
+                unrecorded_contributions.append(d)
+            elif allocated < Decimal(d.amount) - Decimal("0.005"):
+                reconciliation["partial"] += 1
+        matched = bace_matching.match_students(unrecorded_contributions)
         reconciliation["matched"] = len(matched)
-        reconciliation["unmatched"] = len(outstanding_contributions) - len(matched)
+        reconciliation["unmatched"] = len(unrecorded_contributions) - len(matched) + reconciliation["partial"]
+
+    closed_months_set = {
+        row.for_month for row in BaceRentMonthClose.query.all()
+    }
+    closeable_month = bace_tracker.add_months(this_month, -1)
+    recent_completed_months = [
+        {
+            "month": bace_tracker.add_months(this_month, -offset),
+            "closed": bace_tracker.add_months(this_month, -offset) in closed_months_set,
+        }
+        for offset in range(1, 7)
+    ]
 
     return render_template(
         "admin/bace_dashboard.html", today=today, this_month=this_month, summary=summary,
@@ -6382,8 +6544,9 @@ def bace_dashboard():
         not_paid=not_paid, not_due=not_due, base_rows=base_rows, bt=bace_tracker,
         ledger_count=ledger_count, ledger_created=ledger_created,
         reconciliation=reconciliation,
-        closeable_month=bace_tracker.add_months(this_month, -1),
-        closed_month=_bace_month_is_closed(bace_tracker.add_months(this_month, -1)),
+        closeable_month=closeable_month,
+        closed_month=closeable_month in closed_months_set,
+        recent_completed_months=recent_completed_months,
     )
 
 
@@ -6455,6 +6618,7 @@ def bace_pending_list():
     )
 
     from whatsapp_utils import _to_e164
+    base_url = (current_app.config.get("PUBLIC_BASE_URL") or "https://givetokrishna.com").rstrip("/")
 
     pending = []
     for row in summary:
@@ -6463,11 +6627,13 @@ def bace_pending_list():
         student = row["student"]
         due = float(row["this_month_due"])
         property_name = student.bace_property.name if student.bace_property else "BACE"
+        token = bace_student_payment_token(student.id, current_app.config["SECRET_KEY"])
+        pay_url = f"{base_url}/bace-rent?student={student.id}&rent_for={token}"
         message = (
             f"Hare Krishna {student.full_name}, your BACE rent contribution of "
             f"Rs {due:,.0f} for {this_month.strftime('%b-%Y')} ({property_name}) is still "
             f"{row['this_month_status'].lower()}. Kindly contribute at "
-            "https://givetokrishna.com/bace-rent at your earliest convenience. "
+            f"{pay_url} at your earliest convenience. "
             "Thank you! Hare Krishna."
         )
         wa_link = None
@@ -6760,10 +6926,23 @@ def _apply_bace_contribution_filters(query):
     try:
         if date_from_raw:
             date_from = datetime.datetime.strptime(date_from_raw, "%Y-%m-%d")
-            query = query.filter(Donation.donation_date >= date_from)
+            online_start, _ = ist_day_bounds_utc(date_from.date())
+            query = query.filter(
+                or_(
+                    and_(Donation.payment_mode == "online", Donation.donation_date >= online_start),
+                    and_(Donation.payment_mode != "online", Donation.donation_date >= date_from),
+                )
+            )
         if date_to_raw:
             date_to = datetime.datetime.strptime(date_to_raw, "%Y-%m-%d")
-            query = query.filter(Donation.donation_date < date_to + datetime.timedelta(days=1))
+            _, online_end = ist_day_bounds_utc(date_to.date())
+            offline_end = date_to + datetime.timedelta(days=1)
+            query = query.filter(
+                or_(
+                    and_(Donation.payment_mode == "online", Donation.donation_date < online_end),
+                    and_(Donation.payment_mode != "online", Donation.donation_date < offline_end),
+                )
+            )
     except ValueError:
         date_from_raw = date_to_raw = ""
 
@@ -6809,16 +6988,22 @@ def record_bace_rent_payment(donation_id):
             "share this contact detail), then try again."
         )
         return redirect(contribution_logs)
+
+    donation_date = to_ist(donation.donation_date) if donation.payment_mode == "online" else donation.donation_date
+    for_month = bace_tracker.month_start(donation_date.date())
+    if _bace_month_is_closed(for_month):
+        flash(
+            f"{for_month:%B %Y} has been closed after verification. "
+            "Reopen it on the BACE Dashboard before recording rent payments for that month."
+        )
+        return redirect(contribution_logs)
+
     if not donation.bace_property_id:
         donation.bace_property_id = student.bace_property_id
 
     payment = bace_matching.record_matched_donation(donation, student=student)
     if not payment:
-        flash(
-            "Couldn't find exactly one BACE student whose phone or email matches this "
-            "donor -- add them to the roster first (or fix the roster if two students "
-            "share this contact detail), then try again."
-        )
+        flash("This donation could not be recorded (it may already have been recorded).")
         db.session.rollback()
         return redirect(contribution_logs)
 
@@ -6908,14 +7093,16 @@ def allocate_bace_contribution_rent(donation_id):
                 for_month=for_month,
                 amount_paid=amount_paid,
                 date_paid=donation_date.date(),
-                mode="Online (givetokrishna.com)" if donation.payment_mode == "online" else donation.payment_mode.replace("_", " ").title(),
+                mode="Online (givetokrishna.com)" if donation.payment_mode == "online" else (donation.payment_mode or "").replace("_", " ").title() or None,
                 recorded_by=current_user.username,
                 reference=source_reference,
                 source_donation_id=donation.id,
             )
             db.session.add(payment)
+            db.session.flush()
+            bace_matching.reclamp_waiver_for_month(student, for_month)
             log_activity(
-                "bace_contribution_allocate", "bace_rent_payment", None,
+                "bace_contribution_allocate", "bace_rent_payment", payment.id,
                 f"Allocated Rs. {amount_paid:,.2f} from contribution {donation.receipt_number or donation.id} "
                 f"to '{student.full_name}' for {for_month:%b %Y}",
             )
@@ -6923,8 +7110,8 @@ def allocate_bace_contribution_rent(donation_id):
         flash(f"Allocated Rs. {new_total:,.2f}. Rs. {remaining - new_total:,.2f} remains from this contribution.")
         return redirect(return_to or url_for("admin.allocate_bace_contribution_rent", donation_id=donation.id))
 
-    students = BaceStudent.query.filter_by(status="Active").join(BaceProperty).order_by(
-        BaceProperty.name, BaceStudent.full_name,
+    students = BaceStudent.query.options(joinedload(BaceStudent.bace_property)).join(BaceProperty).order_by(
+        BaceStudent.status, BaceProperty.name, BaceStudent.full_name,
     ).all()
     return render_template(
         "admin/bace_contribution_allocate.html", donation=donation, allocations=allocations,
@@ -7004,7 +7191,12 @@ def bace_contributions():
             func.coalesce(func.sum(Donation.amount), 0),
             func.count(Donation.id),
         )
-        .outerjoin(Donation, (Donation.bace_property_id == BaceProperty.id) & (Donation.status == "success"))
+        .outerjoin(
+            Donation,
+            (Donation.bace_property_id == BaceProperty.id)
+            & (Donation.campaign_id == campaign.id)
+            & (Donation.status == "success"),
+        )
         .group_by(BaceProperty.id, BaceProperty.name, BaceProperty.is_active)
         .order_by(BaceProperty.name)
         .all()
@@ -7015,7 +7207,7 @@ def bace_contributions():
     ]
 
     query, filters = _apply_bace_contribution_filters(base_query)
-    query = query.order_by(Donation.donation_date.desc())
+    query = query.options(joinedload(Donation.donor), joinedload(Donation.bace_property)).order_by(Donation.donation_date.desc())
     page = request.args.get("page", 1, type=int)
     pagination = query.paginate(page=page, per_page=DONATIONS_PER_PAGE, error_out=False)
 
@@ -7027,7 +7219,7 @@ def bace_contributions():
     # "matched but not recorded yet" instead of offering the action again.
     already_recorded = defaultdict(list)
     if pagination.items:
-        for payment in BaceRentPayment.query.filter(
+        for payment in BaceRentPayment.query.options(joinedload(BaceRentPayment.student)).filter(
             BaceRentPayment.source_donation_id.in_([d.id for d in pagination.items])
         ).order_by(BaceRentPayment.for_month, BaceRentPayment.id).all():
             already_recorded[payment.source_donation_id].append(payment)

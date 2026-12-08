@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Dhoti Kurta Contribution - {{ org_name }}{% endblock %}
+{% block head_extra %}<link rel="dns-prefetch" href="https://checkout.razorpay.com">{% endblock %}
 {% block content %}
 <section class="donation-hero">
   <div class="donation-hero-copy">
@@ -60,8 +61,7 @@
   </div>
 </div>
 
-<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<script src="{{ url_for('static', filename='js/donation-payment.js') }}"></script>
+<script src="{{ static_url('js/donation-payment.js') }}"></script>
 <script>
 (function () {
   // Page-specific UI only -- the payment flow itself (create order, launch

@@ -1,5 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Donate - {{ org_name }}{% endblock %}
+{% block head_extra %}
+  <link rel="preload" as="image" href="{{ url_for('static', filename='images/deities/krishna-flute-closeup.webp') }}" media="(min-width: 768px)" fetchpriority="high">
+  <link rel="preload" as="image" href="{{ url_for('static', filename='images/deities/krishna-flute-closeup-mobile.webp') }}" media="(max-width: 767.98px)" fetchpriority="high">
+  <link rel="dns-prefetch" href="https://checkout.razorpay.com">
+{% endblock %}
 {% block content %}
 <section class="donation-hero">
   <div class="donation-hero-copy">
@@ -237,19 +242,19 @@
   <div class="section-label"><span>◌</span> Our upcoming temple</div>
   <div class="photo-gallery-grid">
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/temple/aerial-day.jpg') }}" alt="Aerial view of the upcoming temple complex" loading="lazy">
+      <img src="{{ static_url('images/temple/aerial-day-thumb.webp') }}" data-full-src="{{ static_url('images/temple/aerial-day.webp') }}" alt="Aerial view of the upcoming temple complex" width="480" height="270" loading="lazy" decoding="async">
       <div class="photo-card-caption">From Above</div>
     </div>
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/temple/side-left.jpg') }}" alt="Elevation view of the temple's nine shikharas" loading="lazy">
+      <img src="{{ static_url('images/temple/side-left-thumb.webp') }}" data-full-src="{{ static_url('images/temple/side-left.webp') }}" alt="Elevation view of the temple's nine shikharas" width="480" height="270" loading="lazy" decoding="async">
       <div class="photo-card-caption">Nine Sacred Shikharas</div>
     </div>
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/temple/side-right.jpg') }}" alt="Elevation view of the temple building" loading="lazy">
+      <img src="{{ static_url('images/temple/side-right-thumb.webp') }}" data-full-src="{{ static_url('images/temple/side-right.webp') }}" alt="Elevation view of the temple building" width="480" height="270" loading="lazy" decoding="async">
       <div class="photo-card-caption">A Temple Rising</div>
     </div>
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/temple/aerial-dusk.jpg') }}" alt="Aerial view of the temple at dusk, illuminated" loading="lazy">
+      <img src="{{ static_url('images/temple/aerial-dusk-thumb.webp') }}" data-full-src="{{ static_url('images/temple/aerial-dusk.webp') }}" alt="Aerial view of the temple at dusk, illuminated" width="480" height="270" loading="lazy" decoding="async">
       <div class="photo-card-caption">As Evening Falls</div>
     </div>
   </div>
@@ -259,23 +264,23 @@
   <div class="section-label"><span>◌</span> Deity darshan</div>
   <div class="photo-gallery-grid cols-5">
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/deities/rukmini-dwarkadish.jpg') }}" alt="Sri Sri Rukmini Dwarkadish deity darshan" loading="lazy">
+      <img src="{{ static_url('images/deities/rukmini-dwarkadish-thumb.webp') }}" data-full-src="{{ static_url('images/deities/rukmini-dwarkadish.webp') }}" alt="Sri Sri Rukmini Dwarkadish deity darshan" width="480" height="320" loading="lazy" decoding="async">
       <div class="photo-card-caption">Sri Sri Rukmini Dwarkadish</div>
     </div>
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/deities/dwarkadish-closeup.jpg') }}" alt="Close-up darshan of Sri Dwarkadish" loading="lazy">
+      <img src="{{ static_url('images/deities/dwarkadish-closeup-thumb.webp') }}" data-full-src="{{ static_url('images/deities/dwarkadish-closeup.webp') }}" alt="Close-up darshan of Sri Dwarkadish" width="480" height="320" loading="lazy" decoding="async">
       <div class="photo-card-caption">Dwarkadish</div>
     </div>
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/deities/rukmini-dwarkadish-closeup.jpg') }}" alt="Close-up darshan of Sri Sri Rukmini Dwarkadish" loading="lazy">
+      <img src="{{ static_url('images/deities/rukmini-dwarkadish-closeup-thumb.webp') }}" data-full-src="{{ static_url('images/deities/rukmini-dwarkadish-closeup.webp') }}" alt="Close-up darshan of Sri Sri Rukmini Dwarkadish" width="480" height="320" loading="lazy" decoding="async">
       <div class="photo-card-caption">A Closer Darshan</div>
     </div>
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/deities/gaur-nitai.jpg') }}" alt="Sri Sri Gaur Nitai deity darshan" loading="lazy">
+      <img src="{{ static_url('images/deities/gaur-nitai-thumb.webp') }}" data-full-src="{{ static_url('images/deities/gaur-nitai.webp') }}" alt="Sri Sri Gaur Nitai deity darshan" width="480" height="320" loading="lazy" decoding="async">
       <div class="photo-card-caption">Sri Sri Gaur Nitai</div>
     </div>
     <div class="photo-card">
-      <img src="{{ url_for('static', filename='images/deities/jagannath-baldeva-subhadra.jpg') }}" alt="Sri Sri Jagannath Baldeva Subhadra deity darshan" loading="lazy">
+      <img src="{{ static_url('images/deities/jagannath-baldeva-subhadra-thumb.webp') }}" data-full-src="{{ static_url('images/deities/jagannath-baldeva-subhadra.webp') }}" alt="Sri Sri Jagannath Baldeva Subhadra deity darshan" width="480" height="320" loading="lazy" decoding="async">
       <div class="photo-card-caption">Sri Sri Jagannath, Baldeva &amp; Subhadra</div>
     </div>
   </div>
@@ -304,8 +309,7 @@
   <a href="#donation-card" class="btn btn-gold">Give Now →</a>
 </section>
 
-<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<script src="{{ url_for('static', filename='js/donation-payment.js') }}"></script>
+<script src="{{ static_url('js/donation-payment.js') }}"></script>
 <script>
 (function () {
   // Page-specific UI only -- the payment flow itself (create order, launch

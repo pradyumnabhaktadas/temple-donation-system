@@ -224,11 +224,46 @@ window.TempleDonationPayment = (function () {
     window.location.href = url;
   }
 
+  /* Lazily inject Razorpay's checkout.js on first form interaction (or at
+   * submit time if the donor didn't trigger focus/pointer first). Keeping it
+   * out of initial page load removes two third-party network round-trips
+   * (checkout.js + api.razorpay.com/v1/checkout/public) from the critical
+   * path while still ensuring the SDK is ready before the donor finishes
+   * typing their details. */
+  const RAZORPAY_SCRIPT_SRC = 'https://checkout.razorpay.com/v1/checkout.js';
+  let razorpayScriptPromise = null;
+
+  function ensureRazorpayScript() {
+    if (typeof window.Razorpay !== 'undefined') return Promise.resolve();
+    if (razorpayScriptPromise) return razorpayScriptPromise;
+
+    razorpayScriptPromise = new Promise(function (resolve, reject) {
+      let script = document.querySelector('script[src="' + RAZORPAY_SCRIPT_SRC + '"]');
+      if (!script) {
+        script = document.createElement('script');
+        script.src = RAZORPAY_SCRIPT_SRC;
+        script.async = true;
+        document.head.appendChild(script);
+      }
+
+      script.addEventListener('load', function () {
+        resolve();
+      }, { once: true });
+      script.addEventListener('error', function () {
+        razorpayScriptPromise = null;
+        if (script.parentNode) script.parentNode.removeChild(script);
+        reject(new Error('Failed to load Razorpay checkout script'));
+      }, { once: true });
+    });
+    return razorpayScriptPromise;
+  }
+
   /* Resolve once Razorpay's checkout.js has defined the global, or reject
    * after SDK_WAIT_TIMEOUT_MS. See the header comment -- this is the fix
    * for the "needs two clicks" bug. */
   function waitForRazorpay() {
     if (typeof window.Razorpay !== 'undefined') return Promise.resolve();
+    ensureRazorpayScript().catch(function () { /* handled by timeout below */ });
     return new Promise(function (resolve, reject) {
       const startedAt = Date.now();
       const timer = setInterval(function () {
@@ -277,6 +312,17 @@ window.TempleDonationPayment = (function () {
     const csrfToken = csrfMeta.content;
 
     const statusNote = document.getElementById('status-note');
+
+    // Warm up Razorpay checkout.js as soon as the donor interacts with the
+    // form (so it downloads quietly while they fill in their details, without
+    // slowing down initial page load).
+    if (razorpayEnabled) {
+      const preloadSdk = function () {
+        ensureRazorpayScript().catch(function () { /* retried on submit */ });
+      };
+      form.addEventListener('focusin', preloadSdk, { once: true, passive: true });
+      form.addEventListener('pointerdown', preloadSdk, { once: true, passive: true });
+    }
 
     // Guards against a donor managing to start two payments at once (double
     // submit, Enter key while the button is mid-flight). The button's own

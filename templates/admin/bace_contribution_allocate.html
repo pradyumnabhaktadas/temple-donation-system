@@ -33,16 +33,16 @@
     {% if return_to %}<input type="hidden" name="return_to" value="{{ return_to }}">{% endif %}
     <div id="allocation-rows">
       <div class="row g-2 allocation-row mb-2">
-        <div class="col-md-5"><label class="form-label small">Student</label><select class="form-select" name="student_id" required><option value="">Choose student…</option>{% for student in students %}<option value="{{ student.id }}">{{ student.full_name }} — {{ student.bace_property.name if student.bace_property else '?' }}</option>{% endfor %}</select></div>
+        <div class="col-md-5"><label class="form-label small">Student</label><select class="form-select" name="student_id" required><option value="">Choose student…</option>{% for student in students %}<option value="{{ student.id }}">{{ student.full_name }} — {{ student.bace_property.name if student.bace_property else '?' }}{% if not student.is_active %} (Inactive){% endif %}</option>{% endfor %}</select></div>
         <div class="col-md-3"><label class="form-label small">Rent month</label><input class="form-control" type="month" name="for_month" value="{{ today.strftime('%Y-%m') }}" required></div>
-        <div class="col-md-3"><label class="form-label small">Amount (Rs)</label><input class="form-control" type="number" name="amount_paid" min="1" step="1" max="{{ remaining }}" required></div>
+        <div class="col-md-3"><label class="form-label small">Amount (Rs)</label><input class="form-control" type="number" name="amount_paid" min="0.01" step="0.01" max="{{ remaining }}" required></div>
         <div class="col-md-1 d-flex align-items-end"><button type="button" class="btn btn-outline-danger remove-row d-none">×</button></div>
       </div>
     </div>
     <div class="d-flex gap-2 align-items-center mt-2"><button type="button" id="add-allocation-row" class="btn btn-sm btn-outline-secondary">＋ Add another student/month</button><button class="btn btn-gold">Save allocation</button></div>
   </form>
 </div>
-<template id="allocation-row-template"><div class="row g-2 allocation-row mb-2"><div class="col-md-5"><select class="form-select" name="student_id" required><option value="">Choose student…</option>{% for student in students %}<option value="{{ student.id }}">{{ student.full_name }} — {{ student.bace_property.name if student.bace_property else '?' }}</option>{% endfor %}</select></div><div class="col-md-3"><input class="form-control" type="month" name="for_month" value="{{ today.strftime('%Y-%m') }}" required></div><div class="col-md-3"><input class="form-control" type="number" name="amount_paid" min="1" step="1" max="{{ remaining }}" required></div><div class="col-md-1"><button type="button" class="btn btn-outline-danger remove-row">×</button></div></div></template>
+<template id="allocation-row-template"><div class="row g-2 allocation-row mb-2"><div class="col-md-5"><select class="form-select" name="student_id" required><option value="">Choose student…</option>{% for student in students %}<option value="{{ student.id }}">{{ student.full_name }} — {{ student.bace_property.name if student.bace_property else '?' }}{% if not student.is_active %} (Inactive){% endif %}</option>{% endfor %}</select></div><div class="col-md-3"><input class="form-control" type="month" name="for_month" value="{{ today.strftime('%Y-%m') }}" required></div><div class="col-md-3"><input class="form-control" type="number" name="amount_paid" min="0.01" step="0.01" max="{{ remaining }}" required></div><div class="col-md-1"><button type="button" class="btn btn-outline-danger remove-row">×</button></div></div></template>
 <script>
 (() => {
   const rows = document.getElementById('allocation-rows');

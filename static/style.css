@@ -476,7 +476,7 @@ body {
      clears out well before the face -- unlike the earlier centered photos,
      nothing here overlaps the deity's face. */
   background: linear-gradient(100deg, rgba(8,14,28,.93) 0%, rgba(10,18,34,.85) 20%, rgba(14,24,44,.5) 38%, rgba(18,30,52,.14) 52%, transparent 66%),
-              url('images/deities/krishna-flute-closeup.jpg') center 35%/cover no-repeat;
+              url('images/deities/krishna-flute-closeup.webp') center 35%/cover no-repeat;
   color:#fff; box-shadow: 0 18px 38px rgba(15,36,68,.15);
 }
 .donation-hero:before { content:""; position:absolute; inset:0; z-index:-1; background:radial-gradient(circle at 78% 38%, rgba(239,185,88,.32), transparent 18%), radial-gradient(circle at 98% 98%, rgba(255,255,255,.1), transparent 38%); }
@@ -631,7 +631,7 @@ body {
      helping it. This single low-opacity backdrop is what's left.) */
   background:
     linear-gradient(180deg, rgba(15,36,68,.94) 0%, rgba(15,36,68,.97) 55%, rgba(15,36,68,.99) 100%),
-    url('images/deities/krishna-flute-closeup.jpg') center 30%/cover no-repeat;
+    url('images/deities/krishna-flute-closeup.webp') center 30%/cover no-repeat;
 }
 .footer-grid { position:relative; z-index:1; display:grid; grid-template-columns:1.3fr 1fr 1fr; gap:2.2rem; padding:2.8rem 1rem 2.2rem; }
 .footer-brand { display:flex; align-items:center; gap:.7rem; margin-bottom:.7rem; }
@@ -747,7 +747,7 @@ body {
     display:block;
     height:208px;
     margin:1.5rem -1.35rem 0;
-    background:url('images/deities/krishna-flute-closeup.jpg') 68% 30%/cover no-repeat;
+    background:url('images/deities/krishna-flute-closeup-mobile.webp') 68% 30%/cover no-repeat;
   }
   /* 68% horizontally keeps the face in frame in that band: it's in the
      right half of the photo, and a band this shape crops mainly from the
